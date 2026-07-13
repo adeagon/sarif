@@ -20,6 +20,9 @@ let broadcast;
 let searchCache;
 
 beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date('2026-05-15T12:00:00Z'));
+
   db = createTestDb();
   alert = insertAlert(db);
   alertId = alert.id;
@@ -33,6 +36,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   runningAlerts.clear();
+  vi.useRealTimers();
 });
 
 const opts = () => ({ database: db, broadcast });

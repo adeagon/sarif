@@ -16,6 +16,7 @@ beforeEach(() => {
   fetchFn   = vi.fn().mockResolvedValue({ data: MOCK_ROWS, fromCache: false });
   evaluateFn = vi.fn().mockReturnValue({ matchesNew: 0, matchesSeen: 0 });
   vi.useFakeTimers();
+  vi.setSystemTime(new Date('2026-05-15T12:00:00Z'));
 });
 
 afterEach(() => {

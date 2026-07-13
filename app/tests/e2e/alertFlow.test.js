@@ -20,6 +20,9 @@ function buildApp(database) {
 }
 
 beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date('2026-05-15T12:00:00Z'));
+
   db = createTestDb();
   app = buildApp(db);
   vi.stubGlobal('fetch', mockFetchSuccess(SEATS_API_SUCCESS));
@@ -30,6 +33,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   delete process.env.SEATS_API_KEY;
   runningAlerts.clear();
+  vi.useRealTimers();
 });
 
 const ALERT_BODY = {
