@@ -114,3 +114,150 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: ${{ env.IMAGE_URI }}
+
+  deploy:
+    name: Deploy to EKS
+    needs: publish
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, sarif-deploy]
+    timeout-minutes: 30
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      AWS_REGION: us-west-2
+      EKS_CLUSTER: cloud-platform-lab-dev
+      IMAGE_URI: 702516017596.dkr.ecr.us-west-2.amazonaws.com/sarif:${{ github.sha }}
+      OVERLAY_DIR: cloud-platform-lab/k8s/overlays/eks
+      KUSTOMIZE_VERSION: 5.6.0
+      KUSTOMIZE_SHA256_DARWIN_ARM64: 791d9497d2973d4af17c9c0c2b3991ce82e61d1a2bf79f4ef78dd9dce25a6d3d
+      KUBECTL_VERSION: v1.34.9
+      KUBECTL_SHA256_DARWIN_ARM64: fb4448843b83ba82ccfd1d634764ef29a9b47d830a896e87bde496f876a980ac
+    steps:
+      - name: Restrict deploys to main (defense in depth)
+        run: |
+          if [ "${{ github.ref }}" != "refs/heads/main" ]; then
+            echo "::error::Deploys are restricted to the 'main' branch; this run is on '${{ github.ref }}'."
+            exit 1
+          fi
+
+      - name: Checkout manifests (cloud-platform-lab @ pinned commit)
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          repository: adeagon/cloud-platform-lab
+          ref: 4633144eb15d357388fb35408a4a90565956d757  # feat: add EKS CI access and Terraform-owned namespace
+          path: cloud-platform-lab
+          persist-credentials: false
+
+      - name: Install pinned CLIs (kustomize + kubectl, checksum-verified, ephemeral)
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          # kustomize — for `kustomize edit set image`
+          curl -fsSLo "$RUNNER_TEMP/kustomize.tar.gz" \
+            "https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv${KUSTOMIZE_VERSION}/kustomize_v${KUSTOMIZE_VERSION}_darwin_arm64.tar.gz"
+          echo "${KUSTOMIZE_SHA256_DARWIN_ARM64}  ${RUNNER_TEMP}/kustomize.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/kustomize.tar.gz" -C "$RUNNER_TEMP/bin" kustomize
+          # kubectl — pinned to the cluster's 1.34 line (Mac's preinstalled kubectl is +2 minor, outside ±1 skew)
+          curl -fsSLo "$RUNNER_TEMP/bin/kubectl" \
+            "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/darwin/arm64/kubectl"
+          echo "${KUBECTL_SHA256_DARWIN_ARM64}  ${RUNNER_TEMP}/bin/kubectl" | shasum -a 256 -c -
+          chmod 0755 "$RUNNER_TEMP/bin/kustomize" "$RUNNER_TEMP/bin/kubectl"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"   # win over preinstalled binaries
+          "$RUNNER_TEMP/bin/kustomize" version
+          "$RUNNER_TEMP/bin/kubectl" version --client
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        with:
+          role-to-assume: arn:aws:iam::702516017596:role/cloud-platform-lab-github-actions
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Verify AWS identity
+        run: aws sts get-caller-identity
+
+      - name: Configure kubectl for EKS
+        run: aws eks update-kubeconfig --region "$AWS_REGION" --name "$EKS_CLUSTER"
+
+      - name: Pin deployment image to this commit
+        working-directory: ${{ env.OVERLAY_DIR }}
+        run: |
+          kustomize edit set image "sarif=${IMAGE_URI}"
+          echo "Pinned images transformer:"; grep -A2 '^images:' kustomization.yaml || true
+
+      - name: Apply EKS overlay
+        run: kubectl apply -k "$OVERLAY_DIR"
+
+      - name: Wait for rollout
+        run: kubectl rollout status deployment/sarif -n sarif --timeout=300s
+
+      - name: Verify running image matches the published image
+        run: |
+          running="$(kubectl get deployment sarif -n sarif -o jsonpath='{.spec.template.spec.containers[0].image}')"
+          echo "Running image:  $running"
+          echo "Expected image: $IMAGE_URI"
+          if [ "$running" != "$IMAGE_URI" ]; then
+            echo "::error::Deployed image ($running) != expected ($IMAGE_URI)."
+            exit 1
+          fi
+
+      - name: Verify PVC Bound on gp3
+        run: |
+          phase="$(kubectl get pvc sarif-data -n sarif -o jsonpath='{.status.phase}' || true)"
+          sc="$(kubectl get pvc sarif-data -n sarif -o jsonpath='{.spec.storageClassName}' || true)"
+          echo "PVC sarif-data: phase=$phase storageClass=$sc"
+          [ "$phase" = "Bound" ] || { echo "::error::PVC sarif-data not Bound (phase=$phase)."; exit 1; }
+          [ "$sc" = "gp3" ]      || { echo "::error::PVC sarif-data storageClass '$sc' != gp3."; exit 1; }
+
+      - name: Print deployment evidence
+        run: |
+          kubectl get deployment sarif -n sarif -o wide
+          kubectl get pods -n sarif -o wide
+          kubectl get svc sarif -n sarif -o wide
+          kubectl get ingress sarif -n sarif -o wide
+          kubectl get pvc sarif-data -n sarif -o wide
+
+      - name: Smoke test through the ALB
+        run: |
+          # Bounds chosen so the theoretical worst case (hostname 5min + health 10min +
+          # root 2min ≈ 17min) fits well inside the job's timeout-minutes: 30, alongside
+          # rollout's own --timeout=300s (5min) and the earlier setup/apply steps.
+
+          # 1) ALB hostname: 60 attempts, 5s sleep -> ~5 minutes max.
+          host=""
+          for i in $(seq 1 60); do
+            host="$(kubectl get ingress sarif -n sarif -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || true)"
+            [ -n "$host" ] && { echo "ALB hostname: $host"; break; }
+            echo "  [$i/60] no ALB hostname yet; sleep 5s"; sleep 5
+          done
+          [ -n "$host" ] || { echo "::error::ingress/sarif never published an ALB hostname within ~5 minutes (60 attempts x 5s)."; exit 1; }
+
+          # 2) /api/health: 60 attempts, curl --max-time 5, 5s sleep after a failed
+          #    attempt -> ~10 minutes max.
+          ok=false
+          for i in $(seq 1 60); do
+            code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://${host}/api/health" || true)"
+            [ "$code" = "200" ] && { echo "  /api/health -> 200"; ok=true; break; }
+            echo "  [$i/60] /api/health -> ${code:-000}; sleep 5s"; sleep 5
+          done
+          [ "$ok" = true ] || { echo "::error::http://${host}/api/health never returned 200 within ~10 minutes (60 attempts x (5s timeout + 5s sleep))."; exit 1; }
+
+          # 3) /: 12 attempts, curl --max-time 5, 5s sleep after a failed attempt
+          #    -> ~2 minutes max.
+          ok=false
+          for i in $(seq 1 12); do
+            code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://${host}/" || true)"
+            [ "$code" = "200" ] && { echo "  / -> 200"; ok=true; break; }
+            echo "  [$i/12] / -> ${code:-000}; sleep 5s"; sleep 5
+          done
+          [ "$ok" = true ] || { echo "::error::http://${host}/ never returned 200 within ~2 minutes (12 attempts x (5s timeout + 5s sleep))."; exit 1; }
+
+          echo "Deploy verified: image ${IMAGE_URI}; rollout complete; ALB 200 on /api/health and /."
+
+      - name: Dump diagnostics on failure
+        if: failure()
+        run: |
+          kubectl describe deployment/sarif -n sarif || true
+          kubectl get pods -n sarif -o wide || true
+          kubectl describe pods -n sarif || true
+          kubectl get events -n sarif --sort-by=.lastTimestamp || true
+          kubectl describe ingress/sarif -n sarif || true
