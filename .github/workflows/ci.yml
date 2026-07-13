@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -17,10 +18,10 @@ jobs:
         working-directory: app
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
         with:
           node-version: '20'
           cache: npm
@@ -37,3 +38,79 @@ jobs:
 
       - name: Build
         run: npm run build
+
+  publish:
+    name: Publish image to ECR
+    needs: validate
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      AWS_REGION: us-west-2
+      ECR_REPOSITORY: sarif
+      IMAGE_URI: 702516017596.dkr.ecr.us-west-2.amazonaws.com/sarif:${{ github.sha }}
+    steps:
+      - name: Restrict AWS publishing to main
+        run: |
+          if [ "${{ github.ref }}" != "refs/heads/main" ]; then
+            echo "::error::AWS publishing is restricted to the 'main' branch; this run is on '${{ github.ref }}'. Re-run workflow_dispatch from main."
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        with:
+          role-to-assume: arn:aws:iam::702516017596:role/cloud-platform-lab-github-actions
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Verify AWS identity
+        run: aws sts get-caller-identity
+
+      - name: Determine whether image needs publishing
+        id: plan
+        run: |
+          # Reuse the image if its exact full-SHA tag already exists (idempotent reruns,
+          # compatible with immutable ECR tags) — for every event, push and dispatch alike.
+          # Treat ONLY ImageNotFoundException as "absent"; any other error (AccessDenied,
+          # throttling, network, malformed) fails loudly rather than silently rebuilding.
+          set +e
+          err="$(aws ecr describe-images \
+                   --repository-name "$ECR_REPOSITORY" \
+                   --image-ids "imageTag=${{ github.sha }}" \
+                   --region "$AWS_REGION" 2>&1 >/dev/null)"
+          status=$?
+          set -e
+
+          if [ "$status" -eq 0 ]; then
+            echo "Image tag ${{ github.sha }} already exists in ECR — reusing; skipping build/push."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          elif printf '%s' "$err" | grep -q "ImageNotFoundException"; then
+            echo "Image tag ${{ github.sha }} not found in ECR — will build and push."
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Unexpected error checking ECR for image ${{ github.sha }}:"
+            printf '%s\n' "$err"
+            exit 1
+          fi
+
+      - name: Log in to Amazon ECR
+        if: steps.plan.outputs.build == 'true'
+        uses: aws-actions/amazon-ecr-login@d539f0932e70871a027e9d5a9d8fc38589180a64 # v2.1.6
+
+      - name: Set up Docker Buildx
+        if: steps.plan.outputs.build == 'true'
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Build and push image (linux/amd64)
+        if: steps.plan.outputs.build == 'true'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: ./app
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE_URI }}
