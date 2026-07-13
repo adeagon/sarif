@@ -118,7 +118,7 @@ jobs:
   deploy:
     name: Deploy to EKS
     needs: publish
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: [self-hosted, sarif-deploy]
     timeout-minutes: 30
     permissions:
